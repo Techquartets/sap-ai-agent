@@ -31,11 +31,13 @@ class AgentState(TypedDict, total=False):
     cds_delivered: bool
     session_ended: bool
     # Companion artifacts emitted alongside the CDS view (baseinfo JSON, abapGit XML,
-    # plus the new parameters JSON consumed by the backend at runtime).
+    # parameters JSON, plus OData service definition / binding for every scenario).
     cds_ddl_name: Optional[str]
     cds_baseinfo: Optional[str]
     cds_xml: Optional[str]
     cds_parameters_text: Optional[str]
+    cds_srvd_text: Optional[str]
+    cds_srvb_text: Optional[str]
     cds_artifacts_dir: Optional[str]
     # CDS view parameter collection (runs after required_fields are filled).
     # params_phase walks the user through: None -> "ask_date" -> "ask_more" -> "done"

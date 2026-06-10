@@ -1544,6 +1544,69 @@ def _build_parameters_json(parameters: list[dict], ddl_name: str) -> str:
     )
 
 
+# Fixed OData service artifacts emitted for every generated rule scenario.
+SERVICE_DEFINITION_NAME = "ZAI_SERVICE"
+SERVICE_BINDING_NAME = "ZAI_SERV_BINDING"
+
+
+def _service_entity_alias(ddl_name: str) -> str:
+    """Derive a stable OData entity alias from the CDS view name."""
+    name = (ddl_name or "RuleData").strip()
+    for prefix in ("ZC_", "ZAI_", "Zc_", "Zai_"):
+        if name.upper().startswith(prefix.upper()):
+            name = name[len(prefix) :]
+            break
+    alias = re.sub(r"[^A-Za-z0-9_]", "", name) or "RuleData"
+    if alias[0].isdigit():
+        alias = f"Rule{alias}"
+    return alias[:30]
+
+
+def _build_srvd_source(ddl_name: str, ddtext: str) -> str:
+    """ABAP service definition source (``define service``) for ``.srvd.srvd``."""
+    safe_ddl = (ddl_name or "ZC_GeneratedView").strip()
+    alias = _service_entity_alias(safe_ddl)
+    label = (ddtext or "AI Rule Service").replace("'", "''")[:60]
+    return (
+        f"@EndUserText.label: '{label}'\n"
+        f"define service {SERVICE_DEFINITION_NAME} {{\n"
+        f"  expose {safe_ddl} as {alias};\n"
+        f"}}\n"
+    )
+
+
+def _build_srvb_json(ddtext: str) -> str:
+    """Service binding metadata (ABAP File Format) for ``.srvb.srvb``."""
+    desc = (ddtext or "AI Rule OData Service Binding")[:60]
+    return (
+        json.dumps(
+            {
+                "formatVersion": "1",
+                "header": {
+                    "description": desc,
+                    "originalLanguage": "en",
+                },
+                "bindingType": "ODATA V4",
+                "bindingTypeCategory": "webApi",
+                "services": [
+                    {
+                        "name": SERVICE_DEFINITION_NAME,
+                        "versions": [
+                            {
+                                "serviceVersion": "1.0.0",
+                                "serviceDefinition": SERVICE_DEFINITION_NAME,
+                            }
+                        ],
+                    }
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
+
 def _xml_escape(text: str) -> str:
     return (
         (text or "")
@@ -1582,8 +1645,10 @@ def _write_cds_artifacts(
     baseinfo_text: str,
     xml_text: str,
     parameters_text: str,
+    srvd_text: str,
+    srvb_text: str,
 ) -> str | None:
-    """Write the four files into ./generated_cds/<ddl_name>/. Returns the dir, or None on error."""
+    """Write rule artifacts into ./generated_cds/<ddl_name>/. Returns the dir, or None on error."""
     safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", ddl_name or "ZC_GENERATED").strip("_") or "ZC_GENERATED"
     base_root = os.path.abspath(
         os.path.join(os.getcwd(), "generated_cds")
@@ -1615,15 +1680,45 @@ def _write_cds_artifacts(
             encoding="utf-8",
         ) as f:
             f.write(parameters_text or "")
+        with open(
+            os.path.join(out_dir, f"{SERVICE_DEFINITION_NAME}.srvd.srvd"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write(srvd_text or "")
+        with open(
+            os.path.join(out_dir, f"{SERVICE_BINDING_NAME}.srvb.srvb"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write(srvb_text or "")
     except OSError:
         return None
     return out_dir
 
 
+def _format_companion_artifacts_block(
+    ddl_name: str,
+    baseinfo_text: str,
+    xml_text: str,
+    parameters_text: str,
+    srvd_text: str,
+    srvb_text: str,
+) -> str:
+    return (
+        f"\n\n`{ddl_name}.baseinfo`\n\n```json\n{baseinfo_text}\n```\n\n"
+        f"`{ddl_name}.ddls.xml`\n\n```xml\n{xml_text}```\n\n"
+        f"`{ddl_name}.parameters`\n\n```json\n{parameters_text}\n```\n\n"
+        f"`{SERVICE_DEFINITION_NAME}.srvd.srvd`\n\n```abap\n{srvd_text}```\n\n"
+        f"`{SERVICE_BINDING_NAME}.srvb.srvb`\n\n```json\n{srvb_text}\n```"
+    )
+
+
 def _build_cds_artifacts(
     cds_code: str, intent: str
-) -> tuple[str, list[str], str, str, str, list[dict]]:
-    """Returns (ddl_name, tables, baseinfo_text, xml_text, parameters_text, parameters).
+) -> tuple[str, list[str], str, str, str, list[dict], str, str]:
+    """Returns (ddl_name, tables, baseinfo_text, xml_text, parameters_text, parameters,
+    srvd_text, srvb_text).
 
     parameters is the structured list parsed out of the ``with parameters``
     clause; parameters_text is the JSON written to the ``.parameters`` file.
@@ -1635,7 +1730,18 @@ def _build_cds_artifacts(
     xml_text = _build_abapgit_ddls_xml(ddl_name, ddtext)
     parameters = _extract_cds_parameters(cds_code)
     parameters_text = _build_parameters_json(parameters, ddl_name)
-    return ddl_name, tables, baseinfo_text, xml_text, parameters_text, parameters
+    srvd_text = _build_srvd_source(ddl_name, ddtext)
+    srvb_text = _build_srvb_json(ddtext)
+    return (
+        ddl_name,
+        tables,
+        baseinfo_text,
+        xml_text,
+        parameters_text,
+        parameters,
+        srvd_text,
+        srvb_text,
+    )
 
 
 # -----------------------------
@@ -1678,9 +1784,17 @@ def cds_node(state: dict):
         xml_text,
         parameters_text,
         parameters,
+        srvd_text,
+        srvb_text,
     ) = _build_cds_artifacts(cds_code, state.get("intent") or "")
     out_dir = _write_cds_artifacts(
-        ddl_name, cds_code, baseinfo_text, xml_text, parameters_text
+        ddl_name,
+        cds_code,
+        baseinfo_text,
+        xml_text,
+        parameters_text,
+        srvd_text,
+        srvb_text,
     )
 
     artifacts_block = (
@@ -1688,10 +1802,8 @@ def cds_node(state: dict):
         if out_dir
         else "\n\n---\n\n**Companion artifacts** (could not write to disk — copy manually)"
     )
-    artifacts_block += (
-        f"\n\n`{ddl_name}.baseinfo`\n\n```json\n{baseinfo_text}\n```\n\n"
-        f"`{ddl_name}.ddls.xml`\n\n```xml\n{xml_text}```\n\n"
-        f"`{ddl_name}.parameters`\n\n```json\n{parameters_text}\n```"
+    artifacts_block += _format_companion_artifacts_block(
+        ddl_name, baseinfo_text, xml_text, parameters_text, srvd_text, srvb_text
     )
 
     confirmation = (
@@ -1708,6 +1820,8 @@ def cds_node(state: dict):
         "cds_xml": xml_text,
         "cds_parameters_text": parameters_text,
         "cds_parameters": parameters,
+        "cds_srvd_text": srvd_text,
+        "cds_srvb_text": srvb_text,
         "cds_artifacts_dir": out_dir,
     }
 
@@ -1835,9 +1949,17 @@ def syntax_review_node(state: dict):
         xml_text,
         parameters_text,
         parameters,
+        srvd_text,
+        srvb_text,
     ) = _build_cds_artifacts(cds_code, intent)
     out_dir = _write_cds_artifacts(
-        ddl_name, cds_code, baseinfo_text, xml_text, parameters_text
+        ddl_name,
+        cds_code,
+        baseinfo_text,
+        xml_text,
+        parameters_text,
+        srvd_text,
+        srvb_text,
     )
 
     # Build the user-facing summary
@@ -1880,9 +2002,9 @@ def syntax_review_node(state: dict):
         revised_block += (
             f"\n\n**Updated companion artifacts** "
             + (f"(rewritten in `{out_dir}`)" if out_dir else "(disk write failed)")
-            + f"\n\n`{ddl_name}.baseinfo`\n\n```json\n{baseinfo_text}\n```\n\n"
-            f"`{ddl_name}.ddls.xml`\n\n```xml\n{xml_text}```\n\n"
-            f"`{ddl_name}.parameters`\n\n```json\n{parameters_text}\n```"
+            + _format_companion_artifacts_block(
+                ddl_name, baseinfo_text, xml_text, parameters_text, srvd_text, srvb_text
+            )
         )
 
     message = header + issues_block + revised_block
@@ -1902,6 +2024,8 @@ def syntax_review_node(state: dict):
         out["cds_xml"] = xml_text
         out["cds_parameters_text"] = parameters_text
         out["cds_parameters"] = parameters
+        out["cds_srvd_text"] = srvd_text
+        out["cds_srvb_text"] = srvb_text
         out["cds_artifacts_dir"] = out_dir
 
     return out
@@ -1976,22 +2100,32 @@ def cds_review_node(state: dict):
             xml_text,
             parameters_text,
             parameters,
+            srvd_text,
+            srvb_text,
         ) = _build_cds_artifacts(refined, state.get("intent") or "")
         out_dir = _write_cds_artifacts(
-            ddl_name, refined, baseinfo_text, xml_text, parameters_text
+            ddl_name,
+            refined,
+            baseinfo_text,
+            xml_text,
+            parameters_text,
+            srvd_text,
+            srvb_text,
         )
         out["cds_ddl_name"] = ddl_name
         out["cds_baseinfo"] = baseinfo_text
         out["cds_xml"] = xml_text
         out["cds_parameters_text"] = parameters_text
         out["cds_parameters"] = parameters
+        out["cds_srvd_text"] = srvd_text
+        out["cds_srvb_text"] = srvb_text
         out["cds_artifacts_dir"] = out_dir
         review_message += (
             f"\n\n---\n\n**Revised companion artifacts** "
             + (f"(updated in `{out_dir}`)" if out_dir else "(disk write failed)")
-            + f"\n\n`{ddl_name}.baseinfo`\n\n```json\n{baseinfo_text}\n```\n\n"
-            f"`{ddl_name}.ddls.xml`\n\n```xml\n{xml_text}```\n\n"
-            f"`{ddl_name}.parameters`\n\n```json\n{parameters_text}\n```"
+            + _format_companion_artifacts_block(
+                ddl_name, baseinfo_text, xml_text, parameters_text, srvd_text, srvb_text
+            )
         )
 
     out["messages"] = [AIMessage(content=review_message)]
